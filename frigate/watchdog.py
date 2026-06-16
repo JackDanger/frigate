@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import datetime
 import logging
 import threading
@@ -5,16 +7,35 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from multiprocessing.synchronize import Event as MpEvent
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from frigate.object_detection.base import ObjectDetectProcess
 from frigate.util.process import FrigateProcess
 from frigate.util.services import restart_frigate
 
+if TYPE_CHECKING:
+    from frigate.camera import CameraMetrics
+    from frigate.config import FrigateConfig
+
 logger = logging.getLogger(__name__)
 
 MAX_RESTARTS = 5
 RESTART_WINDOW_S = 60
+
+# Detector-wedge recovery. Separate from the "stuck mid-inference" check below:
+# this catches the detector silently ceasing to consume frames while capture keeps
+# running, so detection_fps falls to 0 across all cameras even though frames are
+# still being read and queued. The Docker healthcheck stays "healthy" (the process
+# is up) and recording/live view keep working, so it can go unnoticed for days.
+#
+# detection_fps == 0 is also the NORMAL idle state (detection only runs on motion),
+# so the discriminator is skipped_fps: a frame is "skipped" only when it was offered
+# to the detector and couldn't be taken. At idle nothing is offered (skipped_fps==0);
+# in a wedge frames pile up unconsumed (skipped_fps>0). Requiring that clause is what
+# keeps a genuinely quiet scene from tripping a needless restart.
+WEDGE_SKIPPED_FPS = 1.0  # a camera offering >=1 skipped fps == frames are queued
+WEDGE_SUSTAIN_S = 120  # must persist this long before restarting the detector
+WEDGE_ESCALATE_S = 120  # if still wedged this long after that, restart Frigate
 
 
 @dataclass
@@ -43,12 +64,19 @@ class FrigateWatchdog(threading.Thread):
     def __init__(
         self,
         detectors: dict[str, ObjectDetectProcess],
+        camera_metrics: dict[str, CameraMetrics],
+        config: FrigateConfig,
         stop_event: MpEvent,
     ):
         super().__init__(name="frigate_watchdog")
         self.detectors = detectors
+        self.camera_metrics = camera_metrics
+        self.config = config
         self.stop_event = stop_event
         self._monitored: list[MonitoredProcess] = []
+        # detector-wedge state machine
+        self._wedge_since: float | None = None
+        self._wedge_detector_restarted_at: float | None = None
 
     def register(
         self,
@@ -111,6 +139,64 @@ class FrigateWatchdog(threading.Thread):
         except Exception:
             logger.exception("Failed to restart %s", entry.name)
 
+    def _is_detection_wedged(self, now: float) -> bool:
+        """Detector alive but no longer consuming frames: detection_fps is 0 across
+        all cameras while frames are still being offered to it (skipped_fps > 0).
+
+        Excludes the "stuck mid-inference" case (a detector with detection_start > 0),
+        which the per-detector check below already owns.
+        """
+        if any(d.detection_start.value > 0.0 for d in self.detectors.values()):
+            return False
+
+        total_detection_fps = 0.0
+        frames_queued = False
+        for name, metrics in self.camera_metrics.items():
+            camera = self.config.cameras.get(name)
+            if camera is None or not camera.enabled or not camera.detect.enabled:
+                continue
+            total_detection_fps += metrics.detection_fps.value
+            if (
+                metrics.camera_fps.value > 0
+                and metrics.skipped_fps.value >= WEDGE_SKIPPED_FPS
+            ):
+                frames_queued = True
+
+        return total_detection_fps < 0.1 and frames_queued
+
+    def _check_detection_wedge(self, now: float) -> None:
+        """Two-step recovery for a wedged detector: restart the detection process
+        first; if it stays wedged, escalate to a full Frigate restart."""
+        if not self._is_detection_wedged(now):
+            if self._wedge_since is not None:
+                logger.info("Detection resumed; clearing wedge state.")
+            self._wedge_since = None
+            self._wedge_detector_restarted_at = None
+            return
+
+        if self._wedge_since is None:
+            self._wedge_since = now
+
+        if self._wedge_detector_restarted_at is None:
+            # Step 1: detector-level restart, once the wedge has persisted.
+            if now - self._wedge_since >= WEDGE_SUSTAIN_S:
+                logger.warning(
+                    "Detection appears wedged: frames are being received but "
+                    "detection_fps is 0 across all cameras. Restarting detection "
+                    "process..."
+                )
+                for detector in self.detectors.values():
+                    detector.start_or_restart()
+                self._wedge_detector_restarted_at = now
+        else:
+            # Step 2: still wedged after the detector restart -> full restart.
+            if now - self._wedge_detector_restarted_at >= WEDGE_ESCALATE_S:
+                logger.error(
+                    "Detection still wedged after restarting the detection process. "
+                    "Restarting Frigate..."
+                )
+                restart_frigate()
+
     def run(self) -> None:
         time.sleep(10)
         while not self.stop_event.wait(10):
@@ -132,6 +218,9 @@ class FrigateWatchdog(threading.Thread):
                 ):
                     logger.info("Detection appears to have stopped. Exiting Frigate...")
                     restart_frigate()
+
+            # catch a detector that is alive but no longer consuming frames
+            self._check_detection_wedge(now)
 
             for entry in self._monitored:
                 self._check_process(entry)
