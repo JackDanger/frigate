@@ -126,6 +126,32 @@ class TestWedgeEscalation(unittest.TestCase):
             wd._check_detection_wedge(now=WEDGE_SUSTAIN_S + WEDGE_ESCALATE_S)
             restart_frigate.assert_called_once()
 
+    def test_captures_diagnostics_before_detector_restart(self):
+        wd, det = self._wedged_watchdog()
+
+        with patch("frigate.watchdog.restart_frigate"), patch.object(
+            wd, "_capture_wedge_diagnostics"
+        ) as cap:
+            wd._check_detection_wedge(now=0.0)
+            cap.assert_not_called()  # armed only; no action yet
+
+            # sustained: step 1 fires -> capture must run, then the restart
+            wd._check_detection_wedge(now=WEDGE_SUSTAIN_S)
+            cap.assert_called_once()
+            det.start_or_restart.assert_called_once()
+
+    def test_capture_failure_does_not_block_restart(self):
+        # An internal capture failure (e.g. /proc unreadable) is swallowed by the
+        # method's own guard, so step-1 still restarts the detector.
+        wd, det = self._wedged_watchdog()
+
+        with patch("frigate.watchdog.restart_frigate"), patch(
+            "frigate.watchdog.os.makedirs", side_effect=OSError("nope")
+        ):
+            wd._check_detection_wedge(now=0.0)
+            wd._check_detection_wedge(now=WEDGE_SUSTAIN_S)  # must not raise
+            det.start_or_restart.assert_called_once()
+
     def test_recovery_clears_state_no_restart(self):
         wd, det = self._wedged_watchdog()
 

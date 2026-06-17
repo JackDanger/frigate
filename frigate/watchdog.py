@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import datetime
 import logging
+import os
+import subprocess
 import threading
 import time
 from collections import deque
@@ -36,6 +38,13 @@ RESTART_WINDOW_S = 60
 WEDGE_SKIPPED_FPS = 1.0  # a camera offering >=1 skipped fps == frames are queued
 WEDGE_SUSTAIN_S = 120  # must persist this long before restarting the detector
 WEDGE_ESCALATE_S = 120  # if still wedged this long after that, restart Frigate
+
+# Where to drop a diagnostic snapshot when a wedge is confirmed, taken BEFORE the
+# detector restart wipes the evidence so the recurring wedge can be root-caused
+# (detector blocked on ZMQ/queue comms vs. a CUDA stall under GPU contention).
+# /config is the persistent mount, so captures survive the restart.
+WEDGE_CAPTURE_DIR = "/config/wedge-captures"
+WEDGE_CAPTURE_KEEP = 20
 
 
 @dataclass
@@ -164,6 +173,90 @@ class FrigateWatchdog(threading.Thread):
 
         return total_detection_fps < 0.1 and frames_queued
 
+    def _capture_wedge_diagnostics(self) -> None:
+        """Snapshot the wedged detector's state to /config/wedge-captures BEFORE
+        the recovery restart wipes it. Entirely best-effort: every step is guarded
+        and bounded, and nothing here may raise or block the recovery that follows.
+
+        py-spy of the detector child process is the gold signal (it distinguishes a
+        ZMQ/queue block from a CUDA stall); it is only useful if py-spy is installed
+        in the image. We never install it at runtime. /proc state of the detector is
+        always available as a cheap fallback.
+        """
+        try:
+            os.makedirs(WEDGE_CAPTURE_DIR, exist_ok=True)
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            path = os.path.join(WEDGE_CAPTURE_DIR, f"wedge-{stamp}.txt")
+            with open(path, "w") as out:
+                out.write(f"# in-process watchdog wedge capture {stamp}\n")
+                for name, det in self.detectors.items():
+                    proc = getattr(det, "detect_process", None)
+                    pid = getattr(proc, "pid", None)
+                    out.write(f"\n===== detector {name} pid={pid} =====\n")
+                    if not pid:
+                        out.write("[no detector pid]\n")
+                        continue
+                    self._dump_proc_state(out, pid)
+                    self._dump_pyspy(out, pid)
+            self._prune_wedge_captures()
+            logger.warning("Wedge diagnostics captured -> %s", path)
+        except Exception:
+            logger.exception("Wedge diagnostic capture failed (continuing to restart)")
+
+    @staticmethod
+    def _dump_proc_state(out, pid: int) -> None:
+        for label, fname in (("status", "status"), ("wchan", "wchan"), ("stack", "stack")):
+            out.write(f"--- /proc/{pid}/{label} ---\n")
+            try:
+                with open(f"/proc/{pid}/{fname}") as f:
+                    out.write(f.read())
+                out.write("\n")
+            except OSError as e:
+                out.write(f"[unreadable: {e}]\n")
+
+    @staticmethod
+    def _dump_pyspy(out, pid: int) -> None:
+        out.write(f"--- py-spy dump --pid {pid} ---\n")
+        try:
+            p = subprocess.run(
+                ["py-spy", "dump", "--pid", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            out.write(p.stdout or "")
+            if p.returncode != 0:
+                out.write(f"\n[py-spy rc={p.returncode}: {(p.stderr or '').strip()}]\n")
+        except FileNotFoundError:
+            out.write(
+                "[py-spy NOT installed in the image — richest stack signal MISSING. "
+                "Add py-spy to the frigate image to improve future captures.]\n"
+            )
+        except subprocess.TimeoutExpired:
+            out.write("[py-spy timed out]\n")
+        except OSError as e:
+            out.write(f"[py-spy failed: {e}]\n")
+
+    @staticmethod
+    def _prune_wedge_captures(keep: int = WEDGE_CAPTURE_KEEP) -> None:
+        try:
+            files = sorted(
+                (
+                    os.path.join(WEDGE_CAPTURE_DIR, f)
+                    for f in os.listdir(WEDGE_CAPTURE_DIR)
+                ),
+                key=os.path.getmtime,
+            )
+            for old in files[:-keep] if keep > 0 else files:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
     def _check_detection_wedge(self, now: float) -> None:
         """Two-step recovery for a wedged detector: restart the detection process
         first; if it stays wedged, escalate to a full Frigate restart."""
@@ -185,6 +278,8 @@ class FrigateWatchdog(threading.Thread):
                     "detection_fps is 0 across all cameras. Restarting detection "
                     "process..."
                 )
+                # Snapshot detector state BEFORE the restart wipes the evidence.
+                self._capture_wedge_diagnostics()
                 for detector in self.detectors.values():
                     detector.start_or_restart()
                 self._wedge_detector_restarted_at = now
